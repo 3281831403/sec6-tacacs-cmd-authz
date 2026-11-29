@@ -16,29 +16,57 @@ ANY = "*"
 
 
 def tokenize_command(line):
-    """Split a command line into argv tokens honouring quotes and escapes."""
+    """Split a command line into argv tokens honouring quotes and escapes.
+
+    Tokens are separated by ASCII spaces and tabs. Single or double quotes
+    group their contents into one token without contributing the quote
+    characters themselves; an empty quoted string yields an empty token. A
+    backslash escapes the character that follows it (uniformly for spaces,
+    quotes and backslashes). An unclosed quote or a trailing backslash raises
+    ``ValueError``. A line made only of whitespace yields no tokens.
+    """
     if not isinstance(line, str):
         raise ValueError("command line must be a string")
     tokens = []
     current = []
     quote = None
     started = False
-    escaped = False
-    for ch in line:
+    length = len(line)
+    i = 0
+    while i < length:
+        ch = line[i]
         if ch == "\\":
-            current.append(ch)
+            if i + 1 >= length:
+                raise ValueError("command line ends with a dangling escape")
+            current.append(line[i + 1])
             started = True
+            i += 2
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                current.append(ch)
+            started = True
+            i += 1
             continue
         if ch in (" ", "\t"):
             if started:
                 tokens.append("".join(current))
                 current = []
                 started = False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            started = True
+            i += 1
             continue
         current.append(ch)
         started = True
-    if escaped:
-        raise ValueError("command line ends with a dangling escape")
+        i += 1
+    if quote is not None:
+        raise ValueError("command line has an unclosed quote")
     if started:
         tokens.append("".join(current))
     return tokens
@@ -47,21 +75,33 @@ def tokenize_command(line):
 def _matches_args(extra, patterns):
     if not patterns:
         return True
-    if len(extra) < len(patterns):
+    if len(extra) != len(patterns):
         return False
     for token, pattern in zip(extra, patterns):
+        if pattern == ANY:
+            continue
         if token != pattern:
             return False
     return True
 
 
+def _matches_command(name, argv):
+    return name == ANY or name == argv[0]
+
+
 def authorize(command, rules):
-    """Return the decision for one command line under an ordered rule list."""
+    """Return the decision for one command line under an ordered rule list.
+
+    Every rule is validated before the command line is handled: ``command``
+    must be a star or a concrete word, ``args`` a list of patterns, and both
+    ``action`` and the optional ``arg_perm`` may only be ``permit`` or
+    ``deny``. The first rule in table order that matches the command word and
+    all argument patterns decides the outcome; no match means denial. Denied
+    commands, and permitted commands whose ``arg_perm`` is ``deny``, forward
+    no arguments.
+    """
     if not isinstance(command, str):
         raise ValueError("command must be a string")
-    argv = tokenize_command(command)
-    if not argv:
-        raise ValueError("command line is empty")
     if isinstance(rules, (str, bytes)) or not isinstance(rules, Sequence):
         raise ValueError("rules must be a sequence")
     normalized = []
@@ -73,8 +113,15 @@ def authorize(command, rules):
             raise ValueError("rule command is missing")
         action = rule.get("action")
         if action not in ACTIONS:
-            action = "permit"
-        patterns = list(rule.get("args") or [])
+            raise ValueError("unsupported action")
+        patterns = rule.get("args")
+        if patterns is None:
+            patterns = []
+        elif isinstance(patterns, (str, bytes)) or not isinstance(
+            patterns, Sequence
+        ):
+            raise ValueError("rule arguments must be a sequence")
+        patterns = list(patterns)
         for pattern in patterns:
             if not isinstance(pattern, str):
                 raise ValueError("argument pattern must be a string")
@@ -89,14 +136,19 @@ def authorize(command, rules):
                 "arg_perm": arg_perm,
             }
         )
-    for rule in reversed(normalized):
-        if rule["command"] != argv[0]:
+    argv = tokenize_command(command)
+    if not argv:
+        raise ValueError("command line is empty")
+    for rule in normalized:
+        if not _matches_command(rule["command"], argv):
             continue
         if not _matches_args(argv[1:], rule["args"]):
             continue
         allowed = rule["action"] == "permit"
-        forwarded = list(argv[1:])
-        if not allowed:
-            forwarded = []
-        return {"allowed": allowed, "reason": rule["action"], "args": forwarded}
-    return {"allowed": True, "reason": "no-match", "args": list(argv[1:])}
+        forward = allowed and rule["arg_perm"] == "permit"
+        return {
+            "allowed": allowed,
+            "reason": rule["action"],
+            "args": list(argv[1:]) if forward else [],
+        }
+    return {"allowed": False, "reason": "no-match", "args": []}
